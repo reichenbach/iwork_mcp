@@ -138,20 +138,32 @@ function normalizeTransitionEffect(effect: string): string {
   return e === "none" ? "no transition effect" : e;
 }
 
-// Valid effect names from Keynote's scripting dictionary, for error messages
+/** Transition effect names in a Keynote scripting dictionary. */
+export function parseTransitionEffects(sdef: string): string[] {
+  for (const m of sdef.matchAll(/<enumeration\b[^>]*>([\s\S]*?)<\/enumeration>/g)) {
+    const found = [...m[1].matchAll(/<enumerator\b[^>]*\bname="([^"]+)"/g)].map(x => x[1]);
+    if (found.includes("dissolve") && found.includes("magic move")) return found;
+  }
+  return [];
+}
+
+// Valid effect names from Keynote's scripting dictionary, for error messages.
+// Read from the app bundle: /usr/bin/sdef needs a full Xcode, so it's only the fallback.
 let transitionEffectNames: string[] | undefined;
 async function keynoteTransitionEffects(): Promise<string[]> {
   if (transitionEffectNames) return transitionEffectNames;
-  let names: string[] = [];
-  try {
-    const { stdout } = await execFileAsync("/usr/bin/sdef", [`/Applications/${resolveAppName("Keynote")}.app`], { maxBuffer: 20 * 1024 * 1024 });
-    for (const m of stdout.matchAll(/<enumeration\b[^>]*>([\s\S]*?)<\/enumeration>/g)) {
-      const found = [...m[1].matchAll(/<enumerator\b[^>]*\bname="([^"]+)"/g)].map(x => x[1]);
-      if (found.includes("dissolve") && found.includes("magic move")) { names = found; break; }
-    }
-  } catch {}
-  transitionEffectNames = names;
-  return names;
+  const app = `/Applications/${resolveAppName("Keynote")}.app`;
+  const sources = [
+    () => readFile(join(app, "Contents/Resources/Keynote.sdef"), "utf8"),
+    async () => (await execFileAsync("/usr/bin/sdef", [app], { maxBuffer: 20 * 1024 * 1024 })).stdout,
+  ];
+  for (const read of sources) {
+    try {
+      const names = parseTransitionEffects(await read());
+      if (names.length > 0) return transitionEffectNames = names;
+    } catch {}
+  }
+  return [];
 }
 
 export function registerKeynoteTools(server: McpServer): void {
