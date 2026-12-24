@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, webcrypto } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
 import { join } from "node:path";
@@ -6,6 +6,9 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { OAuthStore, type OAuthStoreOptions, verifyPassphrase } from "./auth.js";
 import { createIWorkServer } from "./server.js";
+
+// Node 18 has no global `crypto`, which the MCP SDK's HTTP transport uses on every request
+globalThis.crypto ??= webcrypto as Crypto;
 
 interface PendingAuthorization { clientId: string; redirectUri: string; state?: string; codeChallenge: string; expiresAt: number }
 interface ConsentAttempt { attempts: number; failures: number; expiresAt: number }

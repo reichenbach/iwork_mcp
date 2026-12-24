@@ -405,7 +405,7 @@ on run argv
         end if
         set yOff to yOff + 70
       end repeat
-      if not ok then error "Could not place an insertion point in the document body to insert the table. Make sure this app has Accessibility permission (System Settings > Privacy & Security > Accessibility) and the document body is editable."
+      if not ok then error "Could not place an insertion point in the document body to insert the table. Make sure this app has Accessibility permission (System Settings > Privacy & Security > Accessibility, or Device Control and Data Access on macOS 27) and the document body is editable."
       click menu item tableItem of menu insertMenu of menu bar 1
       delay 0.4
       click menu item basicItem of menu tableItem of menu item tableItem of menu insertMenu of menu bar 1
@@ -416,7 +416,7 @@ on run argv
     tell front document
       set afterNames to name of every table
       if (count of afterNames) is not ((count of beforeNames) + 1) then
-        error "Table insertion via UI scripting did not take effect. Make sure this app has Accessibility permission (System Settings > Privacy & Security > Accessibility)."
+        error "Table insertion via UI scripting did not take effect. Make sure this app has Accessibility permission (System Settings > Privacy & Security > Accessibility, or Device Control and Data Access on macOS 27)."
       end if
       set newName to ""
       repeat with n in afterNames
@@ -954,6 +954,48 @@ const EXT_MAP: Record<IWorkApp, string> = {
   Keynote: ".key",
 };
 
+// Pages also renames untitled documents after their text ("Untitled 25" → "Quarterly Report"),
+// at any time and again as the text changes, while callers keep using the name a tool returned.
+// Every script reports the open documents' names and ids (stable across renames), so a name
+// that no longer exists can still be traced to its document.
+
+const DOCUMENTS_MARKER = "__iwork_mcp_documents__";
+const seenDocumentIds = new Map<string, Set<string>>();
+
+/** Remember which document ids were seen under which names, from a script's stderr. */
+export function recordDocumentIds(app: IWorkApp, stderr: string): void {
+  const line = stderr.split("\n").find((l) => l.startsWith(DOCUMENTS_MARKER));
+  if (!line) return;
+  try {
+    const [names, ids] = JSON.parse(line.slice(DOCUMENTS_MARKER.length)) as [string[], string[]];
+    if (names.length !== ids.length) return;
+    names.forEach((name, i) => {
+      const key = createdKey(app, name);
+      let known = seenDocumentIds.get(key);
+      if (!known) seenDocumentIds.set(key, known = new Set());
+      known.add(ids[i]);
+    });
+  } catch {}
+}
+
+/** Ids of the documents seen under a name (with or without its file extension). */
+export function documentIdsForName(app: IWorkApp, name: string): string[] {
+  return [...(seenDocumentIds.get(createdKey(app, name)) ?? [])];
+}
+
+/** Wrap a script body so it also reports the open documents' names and ids on stderr. */
+function reportDocuments(app: IWorkApp, scriptBody: string): string {
+  return `
+  const __result = (function () {
+  ${scriptBody}
+  })();
+  try {
+    const __docs = Application("${app} Creator Studio").documents;
+    console.log(${JSON.stringify(DOCUMENTS_MARKER)} + JSON.stringify([__docs.name(), __docs.id()]));
+  } catch (__e) {}
+  return __result;`;
+}
+
 function detectCreatorStudioAppFromScript(script: string): IWorkApp | undefined {
   for (const app of IWORK_APPS) {
     const csName = `${app} Creator Studio`;
@@ -969,7 +1011,8 @@ function detectCreatorStudioAppFromScript(script: string): IWorkApp | undefined 
  * After `const params = JSON.parse(argv[0]);`, inserts a block that:
  * 1. Tries `app.documents.byName(params.documentName)` — if it works, done.
  * 2. On failure, tries with the file extension appended.
- * 3. If that works, mutates `params.documentName` so all downstream code uses it.
+ * 3. On failure, looks for an open document seen under that name before (ids in argv[1]).
+ * 4. If one is found, mutates `params.documentName` so all downstream code uses it.
  *
  * Guards: only activates when Creator Studio is detected, the script references
  * `params.documentName`, and the app can be identified.
@@ -1008,7 +1051,19 @@ export function injectDocumentNameResolution(script: string): string {
       const __extName = params.documentName + ${JSON.stringify(ext)};
       __app2.documents.byName(__extName).name();
       params.documentName = __extName;
-    } catch(__e2) { /* leave params unchanged; original error will surface */ }
+    } catch(__e2) {
+      // If nothing matches, leave params unchanged; the original error will surface
+      const __ids = JSON.parse(argv[1] || "[]");
+      const __renamed = [];
+      for (const __id of __ids) {
+        try { __renamed.push(${appExpr}.documents.byId(__id).name()); } catch(__e3) {}
+      }
+      if (__renamed.length > 1) {
+        throw new Error("Several open documents were named " + JSON.stringify(params.documentName) + " before the app renamed them. " +
+          "Use the current name: " + __renamed.map(function (n) { return JSON.stringify(n); }).join(" or ") + ".");
+      }
+      if (__renamed.length === 1) params.documentName = __renamed[0];
+    }
   }`;
 
   // Insert after the params line
@@ -1035,7 +1090,7 @@ export class OsascriptError extends Error {
     const errorCode = parseErrorCode(stderr);
     // -1719 is also "invalid index"; from System Events it means UI scripting isn't allowed
     const friendly = errorCode === -1719 && stderr.includes("System Events")
-      ? "Accessibility permission missing. Open System Settings → Privacy & Security → Accessibility and allow the app running this server (e.g. Claude or your terminal)."
+      ? "Accessibility permission missing. Open System Settings → Privacy & Security → Accessibility (Device Control and Data Access on macOS 27) and allow the app running this server (e.g. Claude or your terminal)."
       : errorCode !== undefined ? COMMON_ERRORS[errorCode] : undefined;
     const message = friendly
       ? `${friendly}\n\nosascript stderr: ${stderr}`
@@ -1078,18 +1133,24 @@ export function runJXA<T = unknown>(
   const timing = process.env.IWORK_MCP_TIMING === "1";
   const t0 = timing ? Date.now() : 0;
 
+  const body = rewriteAppNames(scriptBody);
+  const app = detectCreatorStudioAppFromScript(body);
+
   // Wrap in run(argv) so osascript calls it with our args
   const fullScript = `
 function run(argv) {
   ${params !== undefined ? "const params = JSON.parse(argv[0]);" : ""}
-  ${scriptBody}
+  ${app ? reportDocuments(app, body) : body}
 }
 `;
 
-  const rewritten = injectDocumentNameResolution(rewriteAppNames(fullScript));
+  const rewritten = injectDocumentNameResolution(fullScript);
   const args = ["-l", "JavaScript", "-e", rewritten];
   if (params !== undefined) {
     args.push(JSON.stringify(params));
+    if (app && typeof params.documentName === "string") {
+      args.push(JSON.stringify(documentIdsForName(app, params.documentName)));
+    }
   }
 
   const label = options?.label ?? "jxa";
@@ -1115,6 +1176,8 @@ function run(argv) {
         reject(new OsascriptError(stderr || error.message, exitCode));
         return;
       }
+
+      if (app) recordDocumentIds(app, stderr);
 
       const trimmed = stdout.trim();
       if (!trimmed) {

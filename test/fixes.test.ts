@@ -6,6 +6,7 @@ import {
   DEFAULT_JXA_TIMEOUT_MS, DEFAULT_SAVE_TIMEOUT_MS,
   buildDocumentFileScript, buildSaveInPlaceScript, neverSavedError,
 } from "../src/jxa.js";
+import { parseTransitionEffects } from "../src/tools/keynote.js";
 import { tableDimensions } from "../src/tools/numbers.js";
 import { createTestServer, type TestContext } from "./helpers/server.js";
 
@@ -173,4 +174,17 @@ describe("save without a path (numbers/pages/keynote save tools)", () => {
       assert.deepEqual(calls.appleScript, [`tell application "${app}" to save document "Q1 \\"final\\" \\\\ v2"`]);
     });
   }
+});
+
+describe("parseTransitionEffects", () => {
+  it("picks the transition enumeration out of a scripting dictionary", () => {
+    const sdef = `<enumeration name="other" code="aaaa"><enumerator name="dissolve" code="bbbb"/></enumeration>
+      <enumeration name="effects" code="cccc"><enumerator name="no transition effect" code="dddd"/>
+      <enumerator code="eeee" name="magic move"/><enumerator name="dissolve" code="ffff"/></enumeration>`;
+    assert.deepEqual(parseTransitionEffects(sdef), ["no transition effect", "magic move", "dissolve"]);
+  });
+
+  it("returns nothing for a dictionary without transitions", () => {
+    assert.deepEqual(parseTransitionEffects("<dictionary/>"), []);
+  });
 });

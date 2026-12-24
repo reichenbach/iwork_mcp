@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { OsascriptError, injectDocumentNameResolution, isCreatorStudio } from "../src/jxa.js";
+import { OsascriptError, documentIdsForName, injectDocumentNameResolution, isCreatorStudio, recordDocumentIds } from "../src/jxa.js";
 
 describe("OsascriptError", () => {
   it("is an instance of Error", () => {
@@ -164,5 +164,57 @@ describe("injectDocumentNameResolution", () => {
         `expected extension ${ext} for ${appName}`,
       );
     }
+  });
+});
+
+describe("documents renamed by the app", () => {
+  // Runs an injected script against stubbed open documents; returns the name it resolved to
+  function resolve(documentName: string, open: Record<string, string>, ids: string[]): string {
+    const ref = (name: string | undefined) => ({
+      name: () => { if (name === undefined) throw new Error("Can't get object. (-1728)"); return name; },
+    });
+    const documents = {
+      name: () => Object.values(open),
+      byName: (n: string) => ref(Object.values(open).find((x) => x === n)),
+      byId: (id: string) => ref(open[id]),
+    };
+    const script = injectDocumentNameResolution(
+      `function run(argv) {\n  const params = JSON.parse(argv[0]);\n  Application("Pages Creator Studio"); return params.documentName;\n}`,
+    );
+    const run = new Function("Application", `${script}\nreturn run;`)(() => ({ documents }));
+    return run([JSON.stringify({ documentName }), JSON.stringify(ids)]);
+  }
+
+  it("finds a renamed document by its id", () => {
+    assert.equal(resolve("Untitled 25", { A: "Quarterly Report", B: "Other" }, ["A"]), "Quarterly Report");
+  });
+
+  it("prefers a document that has the name now", () => {
+    assert.equal(resolve("Untitled 25", { A: "Quarterly Report", B: "Untitled 25" }, ["A", "B"]), "Untitled 25");
+  });
+
+  it("prefers the auto-save name over a renamed document", () => {
+    assert.equal(resolve("Untitled 25", { A: "Quarterly Report", B: "Untitled 25.pages" }, ["A"]), "Untitled 25.pages");
+  });
+
+  it("refuses to guess between several renamed documents", () => {
+    assert.throws(
+      () => resolve("Untitled 25", { A: "Quarterly Report", B: "Invoice" }, ["A", "B"]),
+      /"Quarterly Report" or "Invoice"/,
+    );
+  });
+
+  it("keeps the name when the document was closed or never seen", () => {
+    assert.equal(resolve("Untitled 25", { B: "Other" }, ["A"]), "Untitled 25");
+    assert.equal(resolve("Untitled 25", { B: "Other" }, []), "Untitled 25");
+  });
+
+  it("remembers ids per app and name, ignoring the extension and other output", () => {
+    recordDocumentIds("Pages", 'noise\n__iwork_mcp_documents__[["Rename Me.pages","Other"],["id-1","id-2"]]\n');
+    recordDocumentIds("Pages", '__iwork_mcp_documents__[["New Title"],["id-1"]]\n');
+    recordDocumentIds("Pages", "__iwork_mcp_documents__not json");
+    assert.deepEqual(documentIdsForName("Pages", "Rename Me"), ["id-1"]);
+    assert.deepEqual(documentIdsForName("Pages", "New Title"), ["id-1"]);
+    assert.deepEqual(documentIdsForName("Numbers", "Rename Me"), []);
   });
 });
